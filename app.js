@@ -4,8 +4,11 @@ const DAY = 86400000;
 const PROGRESS_KEY = 'lexi-progress';
 const PROGRESS_BACKUP_KEY = 'koko-okok-progress-backup';
 const PHONETIC_CACHE_KEY = 'koko-okok-ipa-cache-v1';
+const TRANSLATION_CACHE_KEY = 'koko-okok-zh-translation-cache-v1';
 let activeAudio=null,activeAudioUrl=null,activeAudioController=null,activeUtterance=null,audioGeneration=0,testAudioTimer=null;
 let phoneticCache={};try{phoneticCache=JSON.parse(localStorage.getItem(PHONETIC_CACHE_KEY)||'{}')}catch{}
+let translationCache={};try{translationCache=JSON.parse(localStorage.getItem(TRANSLATION_CACHE_KEY)||'{}')}catch{}
+const translationRequests=new Map();
 const audioChannel='BroadcastChannel'in window?new BroadcastChannel('koko-okok-audio-control'):null;
 
 async function loadProgress(){
@@ -56,16 +59,53 @@ function handleTextSelection(){
   const anchor=selection.anchorNode?.parentElement;if(!anchor?.closest('.sense, .lookup-popover'))return;const rect=selection.getRangeAt(0).getBoundingClientRect();showLookup(term,rect);
 }
 
+function translationKey(text){return String(text||'').trim().replace(/\s+/g,' ').toLowerCase()}
+function decodeTranslation(value){const node=document.createElement('textarea');node.innerHTML=String(value||'');return node.value.trim()}
+function saveTranslationCache(){try{localStorage.setItem(TRANSLATION_CACHE_KEY,JSON.stringify(translationCache))}catch{}}
+async function translateToChinese(text){
+  const source=String(text||'').trim().replace(/\s+/g,' '),key=translationKey(source);if(!source)return '';
+  if(translationCache[key])return translationCache[key];
+  if(translationRequests.has(key))return translationRequests.get(key);
+  const request=(async()=>{
+    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),9000);
+    try{
+      const params=new URLSearchParams({q:source,langpair:'en|zh-CN'});
+      const response=await fetch(`https://api.mymemory.translated.net/get?${params}`,{signal:controller.signal});
+      const body=await response.json().catch(()=>null),translated=decodeTranslation(body?.responseData?.translatedText);
+      if(!response.ok||Number(body?.responseStatus||200)!==200||!translated||translationKey(translated)===key)throw new Error('Translation unavailable');
+      translationCache[key]=translated;saveTranslationCache();return translated;
+    }finally{clearTimeout(timer)}
+  })().finally(()=>translationRequests.delete(key));
+  translationRequests.set(key,request);return request;
+}
+async function toggleTranslation(button,target,text){
+  if(!button||!target)return;
+  if(!target.hidden&&target.dataset.error!=='true'){target.hidden=true;button.textContent='Translate';button.setAttribute('aria-expanded','false');return}
+  target.hidden=false;target.dataset.error='false';button.setAttribute('aria-expanded','true');button.textContent='Hide';
+  if(target.dataset.loaded==='true')return;
+  target.classList.add('loading');target.textContent='Translating…';button.disabled=true;
+  try{target.textContent=await translateToChinese(text);target.dataset.loaded='true'}catch{target.dataset.error='true';target.textContent='Translation is temporarily unavailable. Please try again.';button.textContent='Retry';button.setAttribute('aria-expanded','true')}finally{target.classList.remove('loading');button.disabled=false}
+}
+function bindTranslations(word){
+  const wordTarget=$('wordTranslation'),wordButton=$('wordTranslateButton');
+  wordButton.onclick=()=>toggleTranslation(wordButton,wordTarget,cleanHeadword(word));
+  $('senses').querySelectorAll('[data-translate-kind]').forEach(button=>{
+    const index=+button.dataset.index,kind=button.dataset.translateKind,target=$(button.dataset.translationTarget),text=kind==='definition'?word.senses[index]?.definition:word.senses[index]?.example;
+    button.onclick=()=>toggleTranslation(button,target,text);
+  });
+}
+
 function renderWord(autoPlay=true){
   stopAudio();const word=currentWord(); if(!word)return;
   const rec=recordFor(word.id);
-  $('wordText').textContent=cleanHeadword(word); $('posText').textContent=word.grammar||`${word.pos} ${word.level}`;$('phoneticText').textContent='';renderPhonetics(word); $('levelPill').textContent=word.level; $('categoryText').textContent=word.category;
+  $('wordText').textContent=cleanHeadword(word); $('posText').textContent=word.grammar||`${word.pos} ${word.level}`;$('phoneticText').textContent='';renderPhonetics(word); $('levelPill').textContent=word.level; $('categoryText').textContent=word.category;const wordTranslation=$('wordTranslation');wordTranslation.hidden=true;wordTranslation.textContent='';wordTranslation.dataset.loaded='false';wordTranslation.dataset.error='false';$('wordTranslateButton').textContent='Translate';$('wordTranslateButton').setAttribute('aria-expanded','false');
   const indexes=studyIndices(),position=Math.max(0,indexes.indexOf(state.current));$('studyCounter').textContent=state.activeChapter?`Chapter progress · ${position+1} / ${indexes.length}`:`All words · ${position+1} / ${indexes.length}`;
   renderStarRating('learnStars',word);
   $('toggleExamples').textContent=state.showExampleText?'Hide all text':'Show all text';
-  $('senses').innerHTML=word.senses.map((s,i)=>`<div class="sense"><div class="sense-head"><span class="sense-label">${escapeHtml(s.label||word.pos)}</span></div><div class="sense-definition-row"><p>${escapeHtml(s.definition)}</p><span class="sense-actions"><button type="button" class="sense-star ${rec.senseStars?.[i]?'filled':''}" data-sense-star="${i}" aria-label="Mark this meaning as unfamiliar" title="Mark this meaning as unfamiliar">${rec.senseStars?.[i]?'★':'☆'}</button><button class="speak-button" data-sense="definition" data-index="${i}" aria-label="Hear definition"></button></span></div>${s.example?`<div class="example-block"><p class="example"><span class="example-copy">${state.showExampleText?`“${escapeHtml(s.example)}”`:'Sentence text hidden — play the example.'}</span><span class="example-actions"><button class="speak-button" data-sense="example" data-index="${i}" aria-label="Hear example"></button></span></p></div>`:''}</div>`).join('');
+  $('senses').innerHTML=word.senses.map((s,i)=>`<div class="sense"><div class="sense-head"><span class="sense-label">${escapeHtml(s.label||word.pos)}</span></div><div class="sense-definition-row"><p>${escapeHtml(s.definition)}</p><span class="sense-actions"><button type="button" class="translate-button" data-translate-kind="definition" data-index="${i}" data-translation-target="definitionTranslation${i}" aria-controls="definitionTranslation${i}" aria-expanded="false">Translate</button><button type="button" class="sense-star ${rec.senseStars?.[i]?'filled':''}" data-sense-star="${i}" aria-label="Mark this meaning as unfamiliar" title="Mark this meaning as unfamiliar">${rec.senseStars?.[i]?'★':'☆'}</button><button class="speak-button" data-sense="definition" data-index="${i}" aria-label="Hear definition"></button></span></div><p id="definitionTranslation${i}" class="translation-text" hidden></p>${s.example?`<div class="example-block"><p class="example"><span class="example-copy">${state.showExampleText?`“${escapeHtml(s.example)}”`:'Sentence text hidden — play the example.'}</span><span class="example-actions"><button type="button" class="translate-button" data-translate-kind="example" data-index="${i}" data-translation-target="exampleTranslation${i}" aria-controls="exampleTranslation${i}" aria-expanded="false">Translate</button><button class="speak-button" data-sense="example" data-index="${i}" aria-label="Hear example"></button></span></p><p id="exampleTranslation${i}" class="translation-text example-translation" hidden></p></div>`:''}</div>`).join('');
   $('senses').querySelectorAll('[data-sense-star]').forEach(button=>button.onclick=()=>{const index=button.dataset.senseStar;rec.senseStars={...(rec.senseStars||{}),[index]:!rec.senseStars?.[index]};if(!rec.senseStars[index])delete rec.senseStars[index];rec.inWordbook=rec.stars>0||hasSenseStars(rec);if(rec.senseStars[index]){rec.status='learning';rec.due=rec.due||Date.now()}else if(!rec.inWordbook&&rec.status==='learning'){rec.status='new';rec.due=0}button.classList.toggle('filled',!!rec.senseStars[index]);button.textContent=rec.senseStars[index]?'★':'☆';saveProgress();toast(rec.senseStars[index]?'Meaning added to Wordbook':'Meaning removed from Wordbook')});
   $('senses').querySelectorAll('[data-sense]').forEach(b=>{const index=+b.dataset.index,kind=b.dataset.sense;b.onclick=()=>speak(word.senses[index][kind])});
+  bindTranslations(word);
   const now=Date.now();recordFor(word.id).last=now;state.progress.__settings={...(state.progress.__settings||{}),lastWordId:word.id,last:now};saveProgress();window.scrollTo({top:0,behavior:'smooth'});if(autoPlay&&!isMobileDevice())testAudioTimer=setTimeout(()=>{testAudioTimer=null;if(state.view==='learn'&&currentWord()?.id===word.id)speakWord(word)},120);
 }
 function escapeHtml(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[c]))}
